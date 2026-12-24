@@ -10,6 +10,10 @@ const ffmpegCacheDir = path.join(rootDir, 'node_modules', '.cache', 'sorisoop-ff
 
 const KOREAN_APP_NAME = '소리숲 뮤직비디오 스튜디오';
 const ASCII_APP_NAME = 'SoriSoop MV Studio';
+const SIGN_IDENTITY = process.env.MAC_SIGN_IDENTITY || 'Developer ID Application: JOOWAN KIM (6G55J464M8)';
+const NOTARY_PROFILE = process.env.MAC_NOTARY_PROFILE || 'MacDamNotary';
+const ENTITLEMENTS_PATH = path.join(rootDir, 'build', 'mac', 'entitlements.mac.plist');
+const SKIP_NOTARIZE = process.env.SKIP_NOTARIZE === '1';
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 
 const TARGETS = [
@@ -45,6 +49,113 @@ const TARGETS = [
   },
 ];
 
+function signMacAppBundle(appPath) {
+  console.log(`\n[sign] Signing macOS app bundle: ${path.basename(appPath)}...`);
+  const contentsDir = path.join(appPath, 'Contents');
+
+  // Remove non-macOS native binaries from onnxruntime-node inside the Mac app bundle
+  const ortBinDir = path.join(contentsDir, 'Resources', 'app.asar.unpacked', 'node_modules', 'onnxruntime-node', 'bin', 'napi-v3');
+  for (const nonMacPlatform of ['linux', 'win32']) {
+    const p = path.join(ortBinDir, nonMacPlatform);
+    if (fs.existsSync(p)) {
+      fs.rmSync(p, { recursive: true, force: true });
+    }
+  }
+
+  // Collect all nested Mach-O binaries (excluding symlinks and .onnx/.asar data) and nested bundles (.framework, .app, .xpc)
+  const findFiles = spawnSync('find', [contentsDir, '-type', 'f', '!', '-name', '*.onnx', '!', '-name', '*.asar', '!', '-name', '*.png', '!', '-name', '*.jpg', '!', '-name', '*.json', '!', '-name', '*.js', '!', '-name', '*.ts', '!', '-name', '*.css', '!', '-name', '*.html', '!', '-name', '*.ttf', '!', '-name', '*.otf', '!', '-name', '*.woff', '!', '-name', '*.woff2', '!', '-name', '*.txt', '!', '-name', '*.md', '!', '-name', '*.icns', '!', '-name', '*.plist', '!', '-name', '*.strings', '!', '-name', '*.lproj', '!', '-name', '*.pak', '!', '-name', '*.bin', '!', '-name', '*.dat', '!', '-name', '*.wasm'], { cwd: rootDir, encoding: 'utf8' });
+  if (findFiles.status !== 0) {
+    throw new Error(`find files failed: ${findFiles.stderr}`);
+  }
+
+  const machOFiles = [];
+  for (const filePath of findFiles.stdout.split('\n').filter(Boolean)) {
+    const fileRes = spawnSync('file', ['-b', filePath], { cwd: rootDir, encoding: 'utf8' });
+    if (fileRes.status === 0 && fileRes.stdout.includes('Mach-O')) {
+      const isLibrary = filePath.endsWith('.dylib') || filePath.endsWith('.node') || filePath.endsWith('.so');
+      machOFiles.push({ path: filePath, isLibrary });
+    }
+  }
+
+  // Sort deepest first so inner binaries are signed before enclosing bundles
+  machOFiles.sort((a, b) => b.path.split(path.sep).length - a.path.split(path.sep).length);
+
+  for (const item of machOFiles) {
+    const args = ['--force', '--options', 'runtime', '--timestamp', '--sign', SIGN_IDENTITY];
+    if (!item.isLibrary) {
+      args.push('--entitlements', ENTITLEMENTS_PATH);
+    }
+    args.push(item.path);
+    run('codesign', args);
+  }
+
+  // Sign nested bundles (.framework, .app, .xpc) deepest first
+  const findBundles = spawnSync('find', [contentsDir, '-type', 'd', '(', '-name', '*.framework', '-o', '-name', '*.app', '-o', '-name', '*.xpc', ')'], { cwd: rootDir, encoding: 'utf8' });
+  if (findBundles.status !== 0) {
+    throw new Error(`find bundles failed: ${findBundles.stderr}`);
+  }
+  const bundles = findBundles.stdout
+    .split('\n')
+    .filter(Boolean)
+    .sort((a, b) => b.split(path.sep).length - a.split(path.sep).length);
+
+  for (const bundlePath of bundles) {
+    const args = ['--force', '--options', 'runtime', '--timestamp', '--sign', SIGN_IDENTITY];
+    if (bundlePath.endsWith('.app') || bundlePath.endsWith('.xpc')) {
+      args.push('--entitlements', ENTITLEMENTS_PATH);
+    }
+    args.push(bundlePath);
+    run('codesign', args);
+  }
+
+  // Finally sign the top-level .app bundle
+  run('codesign', [
+    '--force',
+    '--options',
+    'runtime',
+    '--timestamp',
+    '--entitlements',
+    ENTITLEMENTS_PATH,
+    '--sign',
+    SIGN_IDENTITY,
+    appPath,
+  ]);
+
+  console.log(`[sign] Signed ${machOFiles.length} Mach-O binaries and ${bundles.length} nested bundles. Verifying...`);
+  run('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath]);
+}
+
+function notarizeAndStapleDmg(dmgPath) {
+  console.log(`\n[sign] Signing DMG: ${path.basename(dmgPath)}...`);
+  run('codesign', [
+    '--force',
+    '--timestamp',
+    '--sign',
+    SIGN_IDENTITY,
+    dmgPath,
+  ]);
+  run('codesign', ['--verify', '--verbose=2', dmgPath]);
+
+  if (SKIP_NOTARIZE) {
+    console.log('[notary] SKIP_NOTARIZE=1, skipping notarization.');
+    return;
+  }
+
+  console.log(`\n[notary] Submitting ${path.basename(dmgPath)} to Apple notary service (profile: ${NOTARY_PROFILE})...`);
+  run('xcrun', [
+    'notarytool',
+    'submit',
+    dmgPath,
+    '--keychain-profile',
+    NOTARY_PROFILE,
+    '--wait',
+  ]);
+
+  console.log(`\n[notary] Stapling ticket to ${path.basename(dmgPath)}...`);
+  run('xcrun', ['stapler', 'staple', dmgPath]);
+  run('xcrun', ['stapler', 'validate', dmgPath]);
+}
+
 function buildKoreanMacDmg(target) {
   const releaseDir = path.join(rootDir, 'release');
   const appOutDir = path.join(releaseDir, target.macOutDir);
@@ -56,13 +167,15 @@ function buildKoreanMacDmg(target) {
   const rwDmgPath = path.join(releaseDir, `.rw-${target.dmgName}`);
   const dmgPath = path.join(releaseDir, target.dmgName);
 
+  signMacAppBundle(srcApp);
+
   fs.rmSync(stageDir, { recursive: true, force: true });
   fs.rmSync(rwDmgPath, { force: true });
   fs.rmSync(dmgPath, { force: true });
 
   fs.mkdirSync(bgDir, { recursive: true });
   fs.copyFileSync(bgSrc, path.join(bgDir, 'background.png'));
-  run('cp', ['-R', srcApp, destApp]);
+  run('ditto', [srcApp, destApp]);
   fs.symlinkSync('/Applications', path.join(stageDir, 'Applications'));
 
   console.log(`\n[dmg] Creating styled ${target.dmgName} with ${KOREAN_APP_NAME}.app...`);
@@ -135,6 +248,8 @@ end tell
     dmgPath,
   ]);
   fs.rmSync(rwDmgPath, { force: true });
+
+  notarizeAndStapleDmg(dmgPath);
 }
 
 function run(cmd, args, extraEnv = {}) {

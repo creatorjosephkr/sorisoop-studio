@@ -20,6 +20,12 @@ fileAssociations:
 mac:
   icon: app-icon.icns
   category: public.app-category.video
+  identity: null
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/mac/entitlements.mac.plist
+  entitlementsInherit: build/mac/entitlements.mac.plist
+  notarize: false
   artifactName: SoriSoop_MV_Studio_v${version}-Mac-${arch}.${ext}
   extendInfo:
     CFBundleDisplayName: 소리숲 뮤직비디오 스튜디오
